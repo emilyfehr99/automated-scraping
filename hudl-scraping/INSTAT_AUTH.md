@@ -1,79 +1,55 @@
 # InStat auth
 
-Hudl InStat has **no** Auth0 `refresh_token` / `offline_access`. Live access is
-always two JWTs (`authorization` + `x-auth-token`) against the Metropole shim.
+Hudl InStat Metropole needs two JWTs (`authorization` + `x-auth-token`). The SPA
+normally does **not** store a refresh token, but Hudl Auth0 **does** allow the
+`refresh_token` grant on client `Mc6UWquyyY4Kqx3lOTEyCBDhveF92CqZ`.
 
-## Single source of truth
+## Durable path (API — no Chrome)
 
-GitHub Actions secrets triad (must stay warm on **both** repos):
+1. **One** successful remint that requests `offline_access` (Auth0 password ROPC
+   or browser login with authorize rewrite) → captures `refresh_token`.
+2. Persist / sync `INSTAT_REFRESH_TOKEN` (plus the JWT triad).
+3. Forever after: `POST https://identity.hudl.com/oauth/token`
+   `grant_type=refresh_token` → new JWTs. No Chrome. No constant harvest.
+
+`ensure_auth` order:
+
+1. env / headers cache JWTs → probe  
+2. auth.json localStorage (chrome-free reuse)  
+3. **Auth0 API** — `refresh_token`, then password ROPC  
+4. cookie / CDP / profile  
+5. opt-in browser login (also rewrites authorize for `offline_access`)
+
+## Secrets (both repos)
 
 | Secret | Role |
 |--------|------|
-| `INSTAT_X_AUTH_TOKEN` | Metropole `x-auth-token` JWT |
-| `INSTAT_AUTHORIZATION` | `Bearer` / Auth0 access JWT |
-| `INSTAT_AUTH_JSON` | base64 Playwright `auth.json` (chrome-free localStorage mint) |
-
-Repos:
-
-- `emilyfehr99/nhl-goalie-hub`
-- `emilyfehr99/automated-scraping`
-
-Any successful remint/harvest **must** sync both via:
+| `INSTAT_REFRESH_TOKEN` | Durable Auth0 renewals (preferred) |
+| `INSTAT_X_AUTH_TOKEN` | Metropole scout JWT |
+| `INSTAT_AUTHORIZATION` | Auth0 Bearer JWT |
+| `INSTAT_AUTH_JSON` | Warm Playwright jar (localStorage fallback) |
+| `HUDL_USERNAME` / `HUDL_PASSWORD` | One-shot ROPC / browser remint when refresh missing |
 
 ```bash
 GH_TOKEN=$(gh auth token) python3 tools/sync_instat_secrets.py
-# defaults --also-repo emilyfehr99/automated-scraping
+# syncs JWTs + jar + refresh_token (when present) to hub + automated-scraping
 ```
-
-Optional password remint: `HUDL_USERNAME` / `HUDL_PASSWORD` (dedicated bot only).
 
 ## Soft-fail contract
 
 | Job | InStat dead? |
 |-----|----------------|
-| `update-goalie-hub` | Soft — PBP/git continues on cache |
-| `daily-metrics-warehouse` | Soft — LLD mirror/cache continues |
-| `player-cards-build` auth | Soft remint → secret JWT fallback; hard only if both dead |
-| `refresh-instat-auth` | Control plane — hard `HARVEST_REQUIRED` only if remint **and** secret JWTs fail probe |
+| `update-goalie-hub` / warehouse | Soft — continue on cache/mirror |
+| `refresh-instat-auth` | Hard `HARVEST_REQUIRED` only if remint **and** secret JWTs fail |
 
-## Preferred paths (no password / no Chrome)
+## If refresh_token missing
 
-When `HUDL_PASSWORD` is wrong/rotated, **do not** fight Auth0 ROPC.
-
-| Path | Command |
-|------|---------|
-| Token bridge (best) | `python3 instat_token_bridge.py` → bookmarklet on InStat |
-| DevTools paste | `python3 instat_import_headers.py --from-clipboard --verify` |
-| Warm jar (no Chrome) | `ensure_auth` → `refresh_from_auth_json_localstorage` via `INSTAT_AUTH_JSON` |
-| CDP (optional) | `bash instat_chrome_debug.sh` then `ensure_auth` with `INSTAT_CDP_URL` |
-
-Then sync both repos (command above).
-
-## Cascade (`ensure_auth`)
-
-1. env / headers cache / `.bak` JWTs → probe  
-2. **auth.json localStorage mint (no Chrome)**  
-3. auth.json cookie navigation  
-4. live CDP  
-5. persistent profile  
-6. password login only if `ALLOW_INSTAT_LOGIN=1` or `INSTAT_DEDICATED_ACCOUNT=1`
-
-## Keepalive
+Fix `HUDL_PASSWORD` (ROPC returns `Wrong email or password` today) **or** bridge:
 
 ```bash
-python3 instat_keepalive.py --install-launchagent --every-hours 3
-python3 instat_keepalive.py --once --force
+python3 instat_token_bridge.py
+# or: python3 instat_import_headers.py --from-clipboard --verify
 ```
 
-When `INSTAT_SECRET_SYNC_TOKEN` / `GH_TOKEN` is set (env or `.instat_keepalive.env`),
-keepalive also syncs the secrets triad to both repos and snapshots `durable_vault/`.
-
-## HARVEST_REQUIRED
-
-If CI prints `HARVEST_REQUIRED`: jars + password remint are dead. One human InStat
-session → bridge/import → `sync_instat_secrets.py` → all consumers heal on next run.
-
-## Shared scout accounts
-
-Password remint kicks other sessions. Prefer bridge/import/jar for shared logins;
-keep a bot-only Hudl user for `INSTAT_DEDICATED_ACCOUNT=1`.
+Then remint once with `INSTAT_DEDICATED_ACCOUNT=1` so authorize rewrite can
+persist `offline_access` refresh_token for API renewals.

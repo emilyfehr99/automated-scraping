@@ -87,6 +87,96 @@ def _headers_bak_path() -> Path:
     return _headers_cache_path().with_suffix(_headers_cache_path().suffix + ".bak_expired")
 
 
+# Hudl Auth0 SPA (InStat hockey). Refresh-token grant is enabled on this client;
+# SPA normally omits offline_access — we request it via ROPC / authorize rewrite.
+_AUTH0_DOMAIN = "https://identity.hudl.com"
+_AUTH0_CLIENT_ID = "Mc6UWquyyY4Kqx3lOTEyCBDhveF92CqZ"
+_AUTH0_REALM = "prod-hudl-users-terraform"
+_AUTH0_REDIRECT_URI = "https://app.hudl.com/instat/hockey/hudl-auth-callback"
+_AUTH0_SCOPE = "openid profile email offline_access"
+
+
+def _refresh_token_path() -> Path:
+    override = os.getenv("INSTAT_REFRESH_TOKEN_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _headers_cache_path().with_name("instat_refresh_token.txt")
+
+
+def _jwt_claims(token: str | None) -> dict | None:
+    if not token:
+        return None
+    raw = token[7:] if token.lower().startswith("bearer ") else token
+    parts = raw.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        pad = "=" * ((4 - len(parts[1]) % 4) % 4)
+        return json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def _load_refresh_token() -> str:
+    env = os.getenv("INSTAT_REFRESH_TOKEN", "").strip()
+    if env:
+        return env
+    path = _refresh_token_path()
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    # Optional field inside headers cache
+    try:
+        cache = _headers_cache_path()
+        if cache.is_file():
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            tok = (data.get("refresh_token") or "").strip()
+            if tok:
+                return tok
+    except Exception:
+        pass
+    return ""
+
+
+def _persist_refresh_token(token: str) -> None:
+    token = (token or "").strip()
+    if not token:
+        return
+    os.environ["INSTAT_REFRESH_TOKEN"] = token
+    path = _refresh_token_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(token, encoding="utf-8")
+        path.chmod(0o600)
+    except Exception as e:
+        logger.debug("Could not write refresh token file: %s", e)
+    try:
+        cache = _headers_cache_path()
+        data = {}
+        if cache.is_file():
+            data = json.loads(cache.read_text(encoding="utf-8"))
+        data["refresh_token"] = token
+        data["refresh_token_updated_at"] = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+        )
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.debug("Could not embed refresh token in headers cache: %s", e)
+    # Session export for CI secret sync
+    try:
+        for session in (
+            Path("instat_auth_session"),
+            Path(__file__).resolve().parents[1] / "instat_auth_session",
+        ):
+            session.mkdir(parents=True, exist_ok=True)
+            (session / "instat_refresh_token.txt").write_text(token, encoding="utf-8")
+    except Exception:
+        pass
+
+
 async def _launch_chromium(playwright, *, headless: bool = True, proxy=None):
     """Launch Chromium; fall back to system Chrome when Playwright browsers missing."""
     last_err: Exception | None = None
@@ -611,6 +701,42 @@ class InStatAPI:
         page = await context.new_page()
         self.auth_headers = {}
         self._attach_header_capture(page)
+        self._auth0_token_bodies: list[dict] = []
+
+        # Ask Auth0 for offline_access so we can renew via /oauth/token forever.
+        async def _rewrite_authorize(route):
+            req = route.request
+            url = req.url or ""
+            if "identity.hudl.com/authorize" in url and "offline_access" not in url:
+                from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
+
+                parts = urlparse(url)
+                q = dict(parse_qsl(parts.query, keep_blank_values=True))
+                scope = q.get("scope") or "openid profile email"
+                if "offline_access" not in scope:
+                    q["scope"] = f"{scope} offline_access".strip()
+                url = urlunparse(parts._replace(query=urlencode(q)))
+                await route.continue_(url=url)
+                return
+            await route.continue_()
+
+        async def _capture_oauth_token(response):
+            try:
+                if "identity.hudl.com/oauth/token" not in (response.url or ""):
+                    return
+                if response.status != 200:
+                    return
+                body = await response.json()
+                if isinstance(body, dict):
+                    self._auth0_token_bodies.append(body)
+                    if body.get("refresh_token"):
+                        _persist_refresh_token(body["refresh_token"])
+                        logger.info("Captured Auth0 refresh_token from browser login")
+            except Exception:
+                pass
+
+        await page.route("**/identity.hudl.com/authorize*", _rewrite_authorize)
+        page.on("response", _capture_oauth_token)
 
         async def _auth0_error_text() -> str:
             for sel in (
@@ -729,13 +855,24 @@ class InStatAPI:
             await context.storage_state(path=auth_path)
         except Exception:
             pass
+        # Prefer Auth0 /oauth/token payload when present (carries refresh_token).
+        for body in reversed(getattr(self, "_auth0_token_bodies", []) or []):
+            if self._headers_from_auth0_token_response(body):
+                await self._ensure_http_client()
+                if await self.probe_auth():
+                    ok = True
+                    break
+
         await browser.close()
         self.browser = None
         self.context = None
         self.page = None
         if not ok:
             raise RuntimeError("Hudl login completed but InStat JWT capture/probe failed")
-        logger.info("Credential login minted verified InStat JWTs")
+        if _load_refresh_token():
+            logger.info("Credential login minted JWTs + Auth0 refresh_token (API renewals enabled)")
+        else:
+            logger.info("Credential login minted verified InStat JWTs")
         return True
 
     def _attach_header_capture(self, page) -> None:
@@ -839,6 +976,142 @@ class InStatAPI:
         except Exception as e:
             logger.debug("Could not persist storage_state: %s", e)
         return True
+
+    def _headers_from_auth0_token_response(self, body: dict) -> bool:
+        """Map Auth0 /oauth/token JSON → Metropole authorization + x-auth-token."""
+        if not isinstance(body, dict):
+            return False
+        refresh = (body.get("refresh_token") or "").strip()
+        if refresh:
+            _persist_refresh_token(refresh)
+
+        authorization = None
+        xt = None
+        for key in ("id_token", "access_token"):
+            tok = (body.get(key) or "").strip()
+            if not tok:
+                continue
+            claims = _jwt_claims(tok)
+            if not claims:
+                continue
+            nested = (claims.get("https://identity.hudl.com/instat_token") or "").strip()
+            if nested:
+                authorization = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
+                xt = nested
+                break
+            # Compact InStat id_token shape: {email, token, exp}
+            if claims.get("token") and not xt:
+                xt = str(claims["token"]).strip()
+
+        # If we only got x-auth from compact id_token, still need a Bearer JWT.
+        if xt and not authorization:
+            for key in ("access_token", "id_token"):
+                tok = (body.get(key) or "").strip()
+                claims = _jwt_claims(tok)
+                if claims and claims.get("iss") == "https://identity.hudl.com/":
+                    authorization = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
+                    nested = (claims.get("https://identity.hudl.com/instat_token") or "").strip()
+                    if nested:
+                        xt = nested
+                    break
+
+        if not authorization or not xt:
+            logger.warning(
+                "Auth0 token response missing Metropole JWTs (keys=%s)",
+                sorted(body) if isinstance(body, dict) else type(body),
+            )
+            return False
+        self.auth_headers = {"x-auth-token": xt, "authorization": authorization}
+        self._persist_auth_headers()
+        return True
+
+    async def refresh_from_auth0_api(self) -> bool:
+        """Pure-HTTP Auth0 mint: refresh_token first, then password ROPC.
+
+        Hudl's SPA does not store refresh_token, but the Auth0 client allows the
+        refresh_token grant. Once we capture offline_access once (ROPC or
+        authorize rewrite during login), CI can renew forever without Chrome.
+        """
+        import urllib.request
+        import urllib.parse
+        import urllib.error
+
+        async def _post_token(form: dict) -> dict | None:
+            data = urllib.parse.urlencode(form).encode("utf-8")
+            req = urllib.request.Request(
+                f"{_AUTH0_DOMAIN}/oauth/token",
+                data=data,
+                headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    "accept": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", "replace")[:300]
+                logger.warning("Auth0 /oauth/token HTTP %s: %s", e.code, err_body)
+                return None
+            except Exception as e:
+                logger.warning("Auth0 /oauth/token failed: %s", e)
+                return None
+
+        # 1) refresh_token grant (no password, no Chrome)
+        refresh = _load_refresh_token()
+        if refresh:
+            body = await _post_token(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": _AUTH0_CLIENT_ID,
+                    "refresh_token": refresh,
+                    "scope": _AUTH0_SCOPE,
+                }
+            )
+            if body and self._headers_from_auth0_token_response(body):
+                await self._ensure_http_client()
+                if await self.probe_auth():
+                    logger.info("InStat JWTs minted via Auth0 refresh_token (API, no Chrome)")
+                    return True
+                logger.warning("Auth0 refresh_token minted JWTs that failed Metropole probe")
+                self.auth_headers = {}
+
+        # 2) Resource Owner Password grant (API login — still no Chrome)
+        if not (_login_allowed() and USERNAME and PASSWORD):
+            return False
+        for form in (
+            {
+                "grant_type": "password",
+                "username": USERNAME,
+                "password": PASSWORD,
+                "client_id": _AUTH0_CLIENT_ID,
+                "scope": _AUTH0_SCOPE,
+            },
+            {
+                "grant_type": "http://auth0.com/oauth/grant-type/password-realm",
+                "username": USERNAME,
+                "password": PASSWORD,
+                "client_id": _AUTH0_CLIENT_ID,
+                "realm": _AUTH0_REALM,
+                "scope": _AUTH0_SCOPE,
+            },
+        ):
+            body = await _post_token(form)
+            if not body:
+                continue
+            if self._headers_from_auth0_token_response(body):
+                await self._ensure_http_client()
+                if await self.probe_auth():
+                    logger.info(
+                        "InStat JWTs minted via Auth0 password grant (API, no Chrome)%s",
+                        " + refresh_token persisted"
+                        if body.get("refresh_token")
+                        else "",
+                    )
+                    return True
+                self.auth_headers = {}
+        return False
 
     async def refresh_from_auth_json_localstorage(self) -> bool:
         """Password-free, Chrome-free mint from auth.json Playwright storage_state.
@@ -1012,10 +1285,10 @@ class InStatAPI:
         return False
 
     async def ensure_auth(self, playwright=None, *, force: bool = False) -> bool:
-        """Token-only auth. Never password-login.
+        """Ensure live Metropole JWTs.
 
-        Order: env/cache/bak JWTs → auth.json cookie harvest → live CDP →
-        already-logged-in persistent profile. Recovery without login: token bridge.
+        Order: env/cache → auth.json localStorage → Auth0 API (refresh_token /
+        password ROPC) → cookie/CDP/profile → opt-in browser login.
         """
         if playwright is not None:
             self._playwright = playwright
@@ -1064,6 +1337,13 @@ class InStatAPI:
         except Exception as e:
             logger.warning("auth.json localStorage mint failed: %s", e)
 
+        # Pure Auth0 HTTP API: refresh_token (durable) → password ROPC.
+        try:
+            if await self.refresh_from_auth0_api():
+                return True
+        except Exception as e:
+            logger.warning("Auth0 API mint failed: %s", e)
+
         if pw is not None:
             try:
                 if await self.refresh_from_storage_state(pw):
@@ -1110,10 +1390,10 @@ class InStatAPI:
             return True
 
         logger.error(
-            "InStat JWTs revoked and cannot be minted. Options:\n"
-            "  ALLOW_INSTAT_LOGIN=1 python3 instat_auth.py --i-accept-kicking-others\n"
-            "  python3 instat_token_bridge.py   # bookmarklet while already in InStat\n"
-            "  INSTAT_DEDICATED_ACCOUNT=1       # bot account that can auto-login"
+            "HARVEST_REQUIRED: InStat JWTs revoked and cannot be minted.\n"
+            "  Prefer: set correct HUDL_* then remint once (captures refresh_token for API renewals)\n"
+            "  Or:     python3 instat_token_bridge.py / instat_import_headers.py\n"
+            "  Then:   sync_instat_secrets.py (includes INSTAT_REFRESH_TOKEN when present)"
         )
         return False
 

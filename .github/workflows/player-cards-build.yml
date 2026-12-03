@@ -180,6 +180,7 @@ jobs:
           INSTAT_AUTH_JSON: ${{ secrets.INSTAT_AUTH_JSON }}
           INSTAT_X_AUTH_TOKEN: ${{ secrets.INSTAT_X_AUTH_TOKEN }}
           INSTAT_AUTHORIZATION: ${{ secrets.INSTAT_AUTHORIZATION }}
+          INSTAT_REFRESH_TOKEN: ${{ secrets.INSTAT_REFRESH_TOKEN }}
           HUDL_USERNAME: ${{ secrets.HUDL_USERNAME }}
           HUDL_PASSWORD: ${{ secrets.HUDL_PASSWORD }}
           INSTAT_DEDICATED_ACCOUNT: "1"
@@ -234,7 +235,14 @@ jobs:
               set_secret("INSTAT_AUTHORIZATION", hdr["authorization"], repo)
               if auth.is_file():
                   set_secret("INSTAT_AUTH_JSON", base64.b64encode(auth.read_bytes()).decode(), repo)
-          print("Synced reminted InStat JWTs to automated-scraping + nhl-goalie-hub")
+              refresh = (hdr.get("refresh_token") or "").strip()
+              if not refresh:
+                  rp = Path("instat_auth_session/instat_refresh_token.txt")
+                  if rp.is_file():
+                      refresh = rp.read_text().strip()
+              if refresh:
+                  set_secret("INSTAT_REFRESH_TOKEN", refresh, repo)
+          print("Synced reminted InStat JWTs (+ refresh_token if present) to both repos")
           PY
 
       - name: Upload InStat auth artifact
