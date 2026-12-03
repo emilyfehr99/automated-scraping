@@ -52,13 +52,21 @@ if os.getenv("DISABLE_AUTO_LOGIN") is None:
 
 
 def _login_allowed() -> bool:
-    """Password login is opt-in only (shared Hudl accounts get kicked).
+    """Password login gate.
 
-    Set ALLOW_INSTAT_LOGIN=1 (one-shot) or INSTAT_DEDICATED_ACCOUNT=1 (bot account).
+    Preferred durable path: INSTAT_DEDICATED_ACCOUNT=1 (automation account —
+    auto-remints JWTs; no Chrome/manual header paste).
+
+    One-shot shared-account override: ALLOW_INSTAT_LOGIN=1 (kicks others).
+
+    INSTAT_NEVER_LOGIN=1 hard-blocks unless dedicated-account mode is on.
     """
-    if os.getenv("ALLOW_INSTAT_LOGIN", "").strip() == "1":
+    dedicated = os.getenv("INSTAT_DEDICATED_ACCOUNT", "").strip() == "1"
+    if dedicated:
         return True
-    if os.getenv("INSTAT_DEDICATED_ACCOUNT", "").strip() == "1":
+    if os.getenv("INSTAT_NEVER_LOGIN", "").strip() == "1":
+        return False
+    if os.getenv("ALLOW_INSTAT_LOGIN", "").strip() == "1":
         return True
     return False
 
@@ -565,7 +573,7 @@ class InStatAPI:
         return proxy_opts
 
     async def login(self, playwright):
-        """Credential login — kicks other users on shared Hudl accounts.
+        """Credential login — remints JWTs for dedicated automation accounts.
 
         Refused unless ALLOW_INSTAT_LOGIN=1 or INSTAT_DEDICATED_ACCOUNT=1.
         """
@@ -586,39 +594,126 @@ class InStatAPI:
             "If this is a shared scout account, other sessions will be kicked."
         )
         proxy_opts = self._get_proxy_config()
+        # Prefer system Chrome — more reliable Auth0 redirects than bundled Chromium.
         browser = await _launch_chromium(playwright, headless=True, proxy=proxy_opts)
-        context = await browser.new_context()
+        context = await browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1280, "height": 900},
+        )
+        await context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        )
         page = await context.new_page()
+        self.auth_headers = {}
+        self._attach_header_capture(page)
 
-        await page.goto("https://app.hudl.com/instat/hockey/login", wait_until="load")
-        await asyncio.sleep(3)
+        async def _auth0_error_text() -> str:
+            for sel in (
+                "#error-element-password",
+                "#error-element-username",
+                ".ulp-error-info",
+                "[data-error-code]",
+                "[id*='error-element']",
+            ):
+                loc = page.locator(sel)
+                try:
+                    if await loc.count():
+                        txt = (await loc.first.inner_text()).strip()
+                        if txt:
+                            return txt
+                except Exception:
+                    continue
+            try:
+                body = await page.inner_text("body")
+            except Exception:
+                return ""
+            for needle in (
+                "email or password is incorrect",
+                "Wrong email or password",
+                "incorrect. Try again",
+                "too many times",
+                "blocked",
+            ):
+                if needle.lower() in body.lower():
+                    return needle
+            return ""
 
+        async def _click_continue() -> None:
+            # Avoid matching "Continue with Google/Apple/…" social buttons.
+            submit = page.locator('button[type="submit"][name="Continue"]')
+            if await submit.count():
+                await submit.first.click()
+                return
+            await page.get_by_role("button", name="Continue", exact=True).click()
+
+        await page.goto("https://app.hudl.com/instat/hockey/login", wait_until="domcontentloaded", timeout=90000)
+        await page.wait_for_selector('input[type="email"]', timeout=30000)
         await page.fill('input[type="email"]', USERNAME)
-        await page.click('button:has-text("Continue")')
-        await asyncio.sleep(3)
-
+        await _click_continue()
+        await page.wait_for_selector('input[type="password"]', timeout=30000)
         await page.fill('input[type="password"]', PASSWORD)
-        await page.click('button:has-text("Continue")')
-        # Wait until Auth0 hands us back to the Hudl SPA (or timeout).
-        try:
-            await page.wait_for_url(
-                lambda u: "identity.hudl.com" not in u and "/login" not in u,
-                timeout=90000,
+        await _click_continue()
+
+        # Auth callback mints JWTs on /stats/add then lands on the SPA.
+        # Do not require a second navigation — capture during this settle window.
+        deadline = time.time() + 90
+        first_have_at: float | None = None
+        while time.time() < deadline:
+            url = page.url
+            err = await _auth0_error_text()
+            if err:
+                await browser.close()
+                raise RuntimeError(
+                    f"Hudl Auth0 rejected login ({err}). "
+                    "Update HUDL_USERNAME / HUDL_PASSWORD secrets "
+                    "(and local hudl_credentials.py)."
+                )
+            have = bool(self.auth_headers.get("x-auth-token") and self.auth_headers.get("authorization"))
+            if have and first_have_at is None:
+                first_have_at = time.time()
+            past_login = (
+                "identity.hudl.com" not in url
+                and "/login" not in url
+                and "hudl-auth-callback" not in url
             )
-        except Exception:
-            await asyncio.sleep(12)
+            if have and past_login:
+                break
+            # Tokens often appear on /stats/add during callback — accept after brief settle.
+            if have and first_have_at is not None and (time.time() - first_have_at) >= 2.0:
+                break
+            await asyncio.sleep(0.5)
 
         auth_path = _auth_file_path()
-        await context.storage_state(path=auth_path)
-        logger.info("Session saved to %s", auth_path)
+        try:
+            await context.storage_state(path=auth_path)
+            logger.info("Session saved to %s", auth_path)
+        except Exception as e:
+            logger.debug("storage_state save: %s", e)
 
-        # Mint API JWTs from this live session before closing.
-        self.browser = browser
-        self.context = context
-        self.page = page
-        self._playwright = playwright
-        ok = await self._goto_and_capture(page)
-        await context.storage_state(path=auth_path)
+        await self._ensure_http_client()
+        ok = False
+        if self.auth_headers.get("x-auth-token") and self.auth_headers.get("authorization"):
+            ok = await self.probe_auth()
+        if not ok:
+            # Fallback: open games page and capture again
+            self.browser = browser
+            self.context = context
+            self.page = page
+            self._playwright = playwright
+            try:
+                ok = await self._goto_and_capture(page)
+            except Exception as e:
+                logger.warning("post-login capture navigation failed: %s", e)
+                ok = False
+
+        try:
+            await context.storage_state(path=auth_path)
+        except Exception:
+            pass
         await browser.close()
         self.browser = None
         self.context = None
@@ -630,15 +725,16 @@ class InStatAPI:
 
     def _attach_header_capture(self, page) -> None:
         async def capture_headers(request):
-            if "api-hockey.instatscout.com/data" in request.url and request.method == "POST":
-                h = request.headers
-                if "x-auth-token" in h:
-                    self.auth_headers["x-auth-token"] = h["x-auth-token"]
-                if "authorization" in h:
-                    self.auth_headers["authorization"] = h["authorization"]
-                if self.auth_headers.get("x-auth-token") and self.auth_headers.get("authorization"):
-                    # Memory only — never persist until probe_auth() succeeds.
-                    pass
+            # Capture from any InStat hockey API call (/data, /stats, /stats/add).
+            # Auth callback often mints JWTs on /stats/add before /data fires.
+            if "api-hockey.instatscout.com" not in request.url:
+                return
+            h = request.headers
+            xt = h.get("x-auth-token")
+            auth = h.get("authorization")
+            if xt and auth:
+                self.auth_headers["x-auth-token"] = xt
+                self.auth_headers["authorization"] = auth
 
         page.on("request", capture_headers)
 
@@ -1038,9 +1134,16 @@ class InStatAPI:
             "_p_season_id": SEASON_ID,
             "_p_team_id": TEAM_ID
         })
-        if result and "data" in result:
+        if result and "data" in result and result["data"]:
+            # Preserve raw envelope for _extract_match_ids, but never treat null matches as a list.
             matches = result["data"]
-            logger.info(f"Retrieved {len(matches)} matches from API")
+            try:
+                block = matches[0].get("scout_uni_advanced_matches_list") if matches else None
+                inner = (block or {}).get("matches") if isinstance(block, dict) else None
+                count = len(inner) if isinstance(inner, list) else 0
+            except Exception:
+                count = len(matches) if isinstance(matches, list) else 0
+            logger.info(f"Retrieved {count} matches from API (season {SEASON_ID})")
             return matches
         return []
 
@@ -1371,7 +1474,7 @@ class InStatAPI:
             
         # Collect all player IDs from BOTH teams for the PBP export
         for t_data in (players_stat.values() if isinstance(players_stat, dict) else players_stat):
-            for p in t_data.get("stat", []):
+            for p in (t_data.get("stat") or []):
                 pid = p.get("player_id")
                 if pid:
                     player_ids.append(int(pid))
