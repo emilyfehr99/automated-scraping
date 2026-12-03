@@ -108,8 +108,11 @@ async def main() -> None:
     logger.info("Minting fresh InStat JWTs via dedicated-account Playwright login...")
     async with async_playwright() as p:
         try:
-            if not await api.ensure_auth(p, force=True):
-                await api.login(p)
+            # ensure_auth(force=True) already runs credential login when allowed;
+            # do not call login() again (double Auth0 attempt kicks/races sessions).
+            ok = await api.ensure_auth(p, force=True)
+            if not ok:
+                logger.error("ensure_auth(force=True) failed to mint verified JWTs")
         except Exception as exc:
             logger.error("Playwright login attempt failed: %s", exc)
 

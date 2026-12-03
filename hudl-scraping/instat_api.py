@@ -687,10 +687,22 @@ class InStatAPI:
                 break
             await asyncio.sleep(0.5)
 
+        have = bool(self.auth_headers.get("x-auth-token") and self.auth_headers.get("authorization"))
+        logger.info(
+            "Post-Auth0 settle url=%s have_tokens=%s",
+            page.url,
+            have,
+        )
+        if not have:
+            # SPA may already hold usable tokens without a captured API request.
+            have = await self._tokens_from_local_storage(page)
+            if have:
+                logger.info("Recovered JWTs from localStorage after Auth0 settle")
+
         auth_path = _auth_file_path()
         try:
             await context.storage_state(path=auth_path)
-            logger.info("Session saved to %s", auth_path)
+            logger.info("Session saved to %s (have_tokens=%s)", auth_path, have)
         except Exception as e:
             logger.debug("storage_state save: %s", e)
 
@@ -699,13 +711,15 @@ class InStatAPI:
         if self.auth_headers.get("x-auth-token") and self.auth_headers.get("authorization"):
             ok = await self.probe_auth()
         if not ok:
-            # Fallback: open games page and capture again
+            # Prefer soft landing on SPA root — team /games often ERR_ABORTS mid-callback.
             self.browser = browser
             self.context = context
             self.page = page
             self._playwright = playwright
             try:
-                ok = await self._goto_and_capture(page)
+                ok = await self._goto_and_capture(
+                    page, url="https://app.hudl.com/instat/hockey"
+                )
             except Exception as e:
                 logger.warning("post-login capture navigation failed: %s", e)
                 ok = False
@@ -778,11 +792,18 @@ class InStatAPI:
         return True
 
     async def _goto_and_capture(self, page, url: str | None = None) -> bool:
-        target = url or f"https://app.hudl.com/instat/hockey/teams/{TEAM_ID}/games"
+        # SPA root is stabler than team /games (fewer mid-nav ERR_ABORTED races).
+        target = url or "https://app.hudl.com/instat/hockey"
         self.auth_headers = {}
         self._attach_header_capture(page)
-        logger.info("Navigating to InStat to capture auth tokens...")
-        await page.goto(target, wait_until="load", timeout=60000)
+        logger.info("Navigating to InStat to capture auth tokens (%s)...", target)
+        try:
+            await page.goto(target, wait_until="domcontentloaded", timeout=60000)
+        except Exception as e:
+            # Auth callback / client redirect often aborts the first goto; page may
+            # still be on a usable InStat URL with localStorage tokens.
+            logger.warning("goto aborted (%s); url now=%s — trying recover", e, page.url)
+            await asyncio.sleep(2)
         try:
             await page.wait_for_url(
                 lambda u: "identity.hudl.com" not in u and "/login" not in u,
@@ -791,7 +812,9 @@ class InStatAPI:
         except Exception:
             await asyncio.sleep(6)
         if "identity.hudl.com" in page.url or "/login" in page.url:
-            logger.warning("Redirected to login — browser session is dead")
+            logger.warning(
+                "Redirected to login — browser session is dead (url=%s)", page.url
+            )
             self.auth_headers = {}
             return False
         ok = await self._wait_for_captured_headers()
@@ -801,6 +824,7 @@ class InStatAPI:
             if ok:
                 logger.info("Captured auth from Hudl localStorage (silent, no login)")
         if not ok:
+            logger.warning("No JWTs after capture navigation (url=%s)", page.url)
             return False
         await self._ensure_http_client()
         if not await self.probe_auth():
