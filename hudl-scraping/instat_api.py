@@ -1346,20 +1346,138 @@ class InStatAPI:
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         self._playwright = playwright
         ok = await self._goto_and_capture(self.page)
-        if not ok:
-            logger.warning(
-                "Persistent profile is logged out — not auto-filling credentials "
-                "(shared-account safe). Log in once in the InStat Chrome debug window."
-            )
+        if ok:
+            logger.info("Persistent-profile auth verified")
+            return True
+        if _login_allowed() and USERNAME and PASSWORD:
+            try:
+                if await self._credential_login_on_page(self.page):
+                    return True
+            except Exception as e:
+                logger.error("Persistent-profile credential login failed: %s", e)
+                return False
+        logger.warning(
+            "Persistent profile logged out; set INSTAT_DEDICATED_ACCOUNT=1 for auto-login"
+        )
+        return False
+
+    async def _credential_login_on_page(self, page) -> bool:
+        """Fill Hudl Auth0 login on an existing page (CDP / persistent / headless)."""
+        if not (_login_allowed() and USERNAME and PASSWORD):
+            logger.warning("Credential login skipped — set INSTAT_DEDICATED_ACCOUNT=1 + HUDL_*")
             return False
-        logger.info("Persistent-profile auth verified")
+
+        async def _auth0_error_text() -> str:
+            for sel in (
+                "#error-element-password",
+                "#error-element-username",
+                ".ulp-error-info",
+                "[data-error-code]",
+                "[id*='error-element']",
+            ):
+                loc = page.locator(sel)
+                try:
+                    if await loc.count():
+                        txt = (await loc.first.inner_text()).strip()
+                        if txt:
+                            return txt
+                except Exception:
+                    continue
+            try:
+                body = await page.inner_text("body")
+            except Exception:
+                return ""
+            for needle in (
+                "email or password is incorrect",
+                "Wrong email or password",
+                "incorrect. Try again",
+                "too many times",
+                "blocked",
+            ):
+                if needle.lower() in body.lower():
+                    return needle
+            return ""
+
+        async def _click_continue() -> None:
+            submit = page.locator('button[type="submit"][name="Continue"]')
+            if await submit.count():
+                await submit.first.click()
+                return
+            await page.get_by_role("button", name="Continue", exact=True).click()
+
+        self.auth_headers = {}
+        self._attach_header_capture(page)
+        logger.warning(
+            "Auto credential login with HUDL_USERNAME (dedicated) — kicks other sessions"
+        )
+        await page.goto(
+            "https://app.hudl.com/instat/hockey/login",
+            wait_until="domcontentloaded",
+            timeout=90000,
+        )
+        await page.wait_for_selector(
+            'input[type="email"], input[name="username"]', timeout=30000
+        )
+        await page.locator('input[type="email"], input[name="username"]').first.fill(
+            USERNAME
+        )
+        await _click_continue()
+        await page.wait_for_selector('input[type="password"]', timeout=30000)
+        await page.fill('input[type="password"]', PASSWORD)
+        await _click_continue()
+
+        deadline = time.time() + 90
+        first_have_at = None
+        while time.time() < deadline:
+            err = await _auth0_error_text()
+            if err:
+                raise RuntimeError(
+                    f"Hudl Auth0 rejected login ({err}). "
+                    "Update HUDL_USERNAME / HUDL_PASSWORD (GH secrets + hudl_credentials.py)."
+                )
+            have = bool(
+                self.auth_headers.get("x-auth-token")
+                and self.auth_headers.get("authorization")
+            )
+            if have and first_have_at is None:
+                first_have_at = time.time()
+            url = (page.url or "").lower()
+            past = (
+                "identity.hudl.com" not in url
+                and "/login" not in url
+                and "hudl-auth-callback" not in url
+            )
+            if have and past:
+                break
+            if have and first_have_at is not None and (time.time() - first_have_at) >= 2.0:
+                break
+            await asyncio.sleep(0.5)
+
+        if not (
+            self.auth_headers.get("x-auth-token")
+            and self.auth_headers.get("authorization")
+        ):
+            if await self._tokens_from_local_storage(page):
+                logger.info("Recovered JWTs from localStorage after auto-login")
+            elif not await self._goto_and_capture(
+                page, url="https://app.hudl.com/instat/hockey"
+            ):
+                return False
+
+        await self._ensure_http_client()
+        if not await self.probe_auth():
+            return False
+        try:
+            if self.context is not None:
+                await self.context.storage_state(path=_auth_file_path())
+        except Exception:
+            pass
+        self._persist_auth_headers()
+        logger.info("Auto credential login minted verified InStat JWTs")
         return True
 
     async def refresh_from_cdp(self, playwright, cdp_url: str | None = None) -> bool:
-        """Attach to an already-logged-in Chrome (chrome --remote-debugging-port=9222).
-
-        Shared-account safe: reuses a live browser session; never submits a password.
-        """
+        """Attach to debug Chrome; reuse session or auto-login with HUDL_*."""
         url = cdp_url or _cdp_url() or "http://127.0.0.1:9222"
         try:
             self.browser = await playwright.chromium.connect_over_cdp(url)
@@ -1368,7 +1486,6 @@ class InStatAPI:
             return False
         contexts = self.browser.contexts
         self.context = contexts[0] if contexts else await self.browser.new_context()
-        # Prefer an existing Hudl tab if present
         self.page = None
         for p in self.context.pages:
             u = (p.url or "").lower()
@@ -1376,19 +1493,33 @@ class InStatAPI:
                 self.page = p
                 break
         if self.page is None:
-            self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
+            self.page = (
+                self.context.pages[0]
+                if self.context.pages
+                else await self.context.new_page()
+            )
         self._playwright = playwright
         ok = await self._goto_and_capture(self.page)
         if ok:
-            logger.info("CDP auth verified (no login — reused live Chrome session)")
+            logger.info("CDP auth verified (reused live Chrome session)")
             return True
+        if _login_allowed() and USERNAME and PASSWORD:
+            try:
+                if await self._credential_login_on_page(self.page):
+                    return True
+            except Exception as e:
+                logger.error("CDP credential login failed: %s", e)
+                return False
+        logger.warning(
+            "CDP Chrome logged out; enable INSTAT_DEDICATED_ACCOUNT=1 for auto-login"
+        )
         return False
 
     async def ensure_auth(self, playwright=None, *, force: bool = False) -> bool:
         """Ensure live Metropole JWTs.
 
-        Order: env/cache → auth.json localStorage → Auth0 API (refresh_token /
-        password ROPC) → cookie/CDP/profile → opt-in browser login.
+        Order: env/cache → localStorage → token_auth cookie → Auth0 ROPC →
+        storage_state → CDP (auto-login) → persistent profile → headless login.
         """
         if playwright is not None:
             self._playwright = playwright
@@ -1466,10 +1597,28 @@ class InStatAPI:
                     cdp_up = True
                 except Exception:
                     cdp_up = False
+                if not cdp_up and _login_allowed():
+                    # Start debug Chrome, then auto-login with HUDL_* (no human).
+                    try:
+                        import subprocess
+                        from pathlib import Path as _P
+
+                        script = _P(__file__).resolve().parent / "instat_chrome_debug.sh"
+                        if script.is_file():
+                            subprocess.run(
+                                ["bash", str(script)],
+                                check=False,
+                                timeout=60,
+                                capture_output=True,
+                            )
+                            urllib.request.urlopen(cdp + "/json/version", timeout=3)
+                            cdp_up = True
+                    except Exception as e:
+                        logger.info("Could not start CDP Chrome: %s", e)
                 if cdp_up and await self.refresh_from_cdp(pw):
                     return True
                 if not cdp_up:
-                    logger.info("No live CDP at %s — skip (will not launch login Chrome)", cdp)
+                    logger.info("No live CDP at %s", cdp)
             except Exception as e:
                 logger.warning("CDP refresh failed: %s", e)
 
@@ -1496,10 +1645,9 @@ class InStatAPI:
             return True
 
         logger.error(
-            "HARVEST_REQUIRED: InStat JWTs + token cookie revoked.\n"
-            "  Workaround (no refresh_token): bash instat_chrome_debug.sh → log into InStat once\n"
-            "    then: python3 instat_keepalive.py --once   # CDP harvest → sync secrets\n"
-            "  Or: python3 instat_token_bridge.py / instat_import_headers.py --from-clipboard --verify"
+            "HARVEST_REQUIRED: could not mint InStat JWTs.\n"
+            "  CDP auto-login needs INSTAT_DEDICATED_ACCOUNT=1 and a working HUDL_PASSWORD.\n"
+            "  Update GH secrets + hudl_credentials.py, then: python3 instat_keepalive.py --once"
         )
         return False
 

@@ -151,12 +151,11 @@ async def run_once(*, force: bool = False) -> int:
     from playwright.async_api import async_playwright
     from instat_api import InStatAPI, _jwt_exp
 
-    # Non-refresh workaround: harvest from live CDP Chrome / token cookie / warm jar.
-    # Do not force password remint or Auth0 refresh_token.
-    os.environ.setdefault("INSTAT_NEVER_LOGIN", "1")
-    os.environ.pop("ALLOW_INSTAT_LOGIN", None)
-    os.environ.pop("INSTAT_DEDICATED_ACCOUNT", None)
-    os.environ["DISABLE_AUTO_LOGIN"] = "1"
+    # Unattended path: CDP Chrome + HUDL_* auto-login (no human, no refresh_token).
+    os.environ["INSTAT_DEDICATED_ACCOUNT"] = "1"
+    os.environ["ALLOW_INSTAT_LOGIN"] = "1"
+    os.environ["DISABLE_AUTO_LOGIN"] = "0"
+    os.environ.pop("INSTAT_NEVER_LOGIN", None)
     os.environ.pop("INSTAT_ALLOW_REFRESH_TOKEN", None)
 
     # Self-heal missing Playwright browsers
@@ -182,10 +181,9 @@ async def run_once(*, force: bool = False) -> int:
         ok = await api.ensure_auth(pw, force=force)
         if not ok:
             print(
-                "KEEPALIVE_FAIL / HARVEST_REQUIRED: no live CDP session / token cookie.\n"
-                "  bash instat_chrome_debug.sh  # log into InStat once in that window\n"
-                "  python3 instat_token_bridge.py\n"
-                "Then re-run keepalive to sync GH secrets (no refresh_token needed).\n",
+                "KEEPALIVE_FAIL: CDP auto-login could not mint JWTs.\n"
+                "Update HUDL_USERNAME / HUDL_PASSWORD (hudl_credentials.py + GH secrets),\n"
+                "then: python3 instat_keepalive.py --once\n",
                 file=sys.stderr,
             )
             return 1
