@@ -1,33 +1,32 @@
-# InStat auth — unattended CDP auto-login
+# InStat auth — fully automated heal
 
-No refresh_token. No manual JWT harvest. With working `HUDL_USERNAME` /
-`HUDL_PASSWORD`, keepalive starts debug Chrome over CDP and logs in for you.
+No manual login. No JWT paste. No refresh_token.
 
-## Local (set and forget)
+## What works unattended
+
+`instat_auto_heal.py`:
+
+1. Auth0 `change_password` for `HUDL_USERNAME`  
+2. IMAP-read reset mail (`GMAIL_USER` + `GMAIL_APP_PASSWORD`)  
+3. Headless set new password → login → persist jar/JWTs → optional GH sync  
 
 ```bash
-# credentials in hudl_credentials.py and/or env / GH secrets
-python3 instat_keepalive.py --install-launchagent --every-hours 3
+# GMAIL_* in CascadeProjects/.env ; HUDL_* must be the InStat scout login
+INSTAT_AUTO_HEAL_SYNC=1 python3 instat_auto_heal.py
 python3 instat_keepalive.py --once
 ```
 
-What `--once` does:
+**Hard requirement:** `GMAIL_USER` mailbox must receive mail for the **InStat scout**
+Hudl user. A fan.hudl.com account can be healed but cannot mint Metropole JWTs.
 
-1. Reuse live JWTs if Metropole still accepts them  
-2. Else `token` cookie → `/users/token_auth`  
-3. Else start/attach CDP Chrome → **auto-fill Auth0 login with HUDL_***  
-4. Persist `auth.json` + headers cache → sync GH secrets when `GH_TOKEN` set  
+## Keepalive (after heal)
 
-CI then **reuses** those secrets (probe first; remint only if dead).
+```bash
+python3 instat_keepalive.py --install-launchagent --every-hours 3
+```
 
-## Required secrets (both repos)
+CDP auto-login with healed `HUDL_*` — no human.
 
-| Secret | Role |
-|--------|------|
-| `HUDL_USERNAME` / `HUDL_PASSWORD` | Unattended Auth0 login (must be current) |
-| `INSTAT_X_AUTH_TOKEN` / `INSTAT_AUTHORIZATION` | Warm JWTs for CI |
-| `INSTAT_AUTH_JSON` | Warm jar |
+## CI
 
-If Auth0 returns “Wrong email or password”, update the password in
-`hudl_credentials.py` **and** both repos’ GH secrets — automation cannot mint
-with a stale password.
+Probe warm secrets first; remint only when dead. Soft-fail data jobs on InStat.
