@@ -117,7 +117,12 @@ async def main() -> None:
             logger.error("Playwright login attempt failed: %s", exc)
 
     if not await api.probe_auth():
-        logger.error("InStat auth probe failed after login attempt")
+        logger.error(
+            "HARVEST_REQUIRED: InStat auth probe failed after cascade "
+            "(env/cache → auth.json localStorage → cookies/CDP/profile → password). "
+            "Run instat_token_bridge.py or instat_import_headers.py --from-clipboard --verify, "
+            "then sync_instat_secrets.py --also-repo emilyfehr99/automated-scraping"
+        )
         await api.close()
         raise SystemExit(1)
 

@@ -114,9 +114,9 @@ async def verify_instat() -> dict[str, Any]:
     sys.path.insert(0, str(ROOT))
     # Do NOT force dedicated login — test silent remint first
     os.environ.pop("ALLOW_INSTAT_LOGIN", None)
-    from instat_api import InstatAPI
+    from instat_api import InStatAPI
 
-    api = InstatAPI()
+    api = InStatAPI()
     from playwright.async_api import async_playwright
 
     result: dict[str, Any] = {"ok": False, "path": None, "error": None}

@@ -155,8 +155,9 @@ async def run_once(*, force: bool = False) -> int:
         ok = await api.ensure_auth(pw, force=force)
         if not ok:
             print(
-                "KEEPALIVE_FAIL: dedicated-account login could not mint JWTs.\n"
-                "Check HUDL_USERNAME / HUDL_PASSWORD (hudl_credentials.py).\n",
+                "KEEPALIVE_FAIL / HARVEST_REQUIRED: could not mint JWTs.\n"
+                "Try auth.json jar / token bridge / import headers, then sync_instat_secrets.\n"
+                "Password path: HUDL_USERNAME / HUDL_PASSWORD (dedicated bot only).\n",
                 file=sys.stderr,
             )
             return 1
@@ -192,6 +193,60 @@ async def run_once(*, force: bool = False) -> int:
                 dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         except Exception as e:
             print(f"header mirror warn: {e}", file=sys.stderr)
+
+        # Optional: push GH secrets triad to both repos when a PAT is present.
+        try:
+            hub = Path("/Users/emilyfehr8/CascadeProjects/nhl-goalie-hub")
+            sync = hub / "tools" / "sync_instat_secrets.py"
+            token = (
+                os.environ.get("INSTAT_SECRET_SYNC_TOKEN")
+                or os.environ.get("GH_TOKEN")
+                or os.environ.get("GITHUB_TOKEN")
+                or ""
+            ).strip()
+            if sync.is_file() and token:
+                import shutil
+                import subprocess
+
+                session = hub / "instat_auth_session"
+                session.mkdir(parents=True, exist_ok=True)
+                cache = Path.home() / ".cache" / "player-cards" / "instat_headers_cache.json"
+                if cache.is_file():
+                    shutil.copy2(cache, session / "instat_headers_cache.json")
+                auth_json = ROOT / "auth.json"
+                if auth_json.is_file():
+                    shutil.copy2(auth_json, session / "auth.json")
+                env = {**os.environ, "GH_TOKEN": token}
+                r = subprocess.run(
+                    [sys.executable, str(sync), "--also-repo", "emilyfehr99/automated-scraping"],
+                    cwd=str(hub),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if r.returncode != 0:
+                    print(f"secret sync warn: {r.stderr or r.stdout}", file=sys.stderr)
+                else:
+                    print("secret sync OK → nhl-goalie-hub + automated-scraping")
+            elif not token:
+                print("secret sync skipped (no INSTAT_SECRET_SYNC_TOKEN / GH_TOKEN)")
+        except Exception as e:
+            print(f"secret sync warn: {e}", file=sys.stderr)
+
+        # Local durable snapshot (does not replace GH secrets)
+        try:
+            import subprocess
+
+            subprocess.run(
+                [sys.executable, str(ROOT / "durable_access_vault.py"), "--snapshot"],
+                cwd=str(ROOT),
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except Exception as e:
+            print(f"vault snapshot warn: {e}", file=sys.stderr)
 
         print(
             f"KEEPALIVE_OK authorization_ttl={hours(auth)} "
