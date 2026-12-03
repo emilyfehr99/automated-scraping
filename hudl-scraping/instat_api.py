@@ -10,6 +10,7 @@ Usage:
 """
 
 import asyncio
+import base64
 import csv
 import json
 import os
@@ -839,11 +840,95 @@ class InStatAPI:
             logger.debug("Could not persist storage_state: %s", e)
         return True
 
+    async def refresh_from_auth_json_localstorage(self) -> bool:
+        """Password-free, Chrome-free mint from auth.json Playwright storage_state.
+
+        Hudl SPA already persisted `auth0_token` / `id_token` / `AuthUser` into the
+        storage_state JSON. Reading them directly avoids launching Chromium just to
+        re-read localStorage — the real password workaround for CI/local remint when
+        a warm auth.json (INSTAT_AUTH_JSON) is present.
+        """
+        auth_path = Path(_auth_file_path())
+        if not auth_path.is_file():
+            logger.info("No auth.json at %s — skip localStorage mint", auth_path)
+            return False
+        try:
+            state = json.loads(auth_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning("auth.json unreadable (%s): %s", auth_path, e)
+            return False
+
+        ls: dict[str, str] = {}
+        for origin in state.get("origins") or []:
+            origin_url = (origin.get("origin") or "").lower()
+            if "hudl.com" not in origin_url and "instat" not in origin_url:
+                continue
+            for item in origin.get("localStorage") or []:
+                name = item.get("name") or ""
+                val = item.get("value")
+                if name and isinstance(val, str):
+                    ls[name] = val
+
+        auth0 = (ls.get("auth0_token") or "").strip()
+        xt = (ls.get("id_token") or "").strip()
+        if not xt:
+            try:
+                au = json.loads(ls.get("AuthUser") or "{}")
+                xt = (au.get("token") or "").strip()
+            except Exception:
+                xt = ""
+        # Auth0 access/ID JWT embeds the InStat scout token — prefer it when present.
+        if auth0:
+            try:
+                nested = None
+                raw = auth0[7:] if auth0.lower().startswith("bearer ") else auth0
+                pad = "=" * ((4 - len(raw.split(".")[1]) % 4) % 4)
+                claims = json.loads(
+                    base64.urlsafe_b64decode(raw.split(".")[1] + pad).decode(
+                        "utf-8", "replace"
+                    )
+                )
+                nested = (claims.get("https://identity.hudl.com/instat_token") or "").strip()
+                if nested:
+                    xt = nested
+            except Exception:
+                pass
+
+        if not auth0 or not xt:
+            logger.info(
+                "auth.json localStorage missing auth0_token/id_token "
+                "(keys=%s) — skip Chrome-free mint",
+                sorted(ls)[:12],
+            )
+            return False
+
+        authorization = auth0 if auth0.lower().startswith("bearer ") else f"Bearer {auth0}"
+        self.auth_headers = {
+            "x-auth-token": xt,
+            "authorization": authorization,
+        }
+        await self._ensure_http_client()
+        if not await self.probe_auth():
+            logger.warning(
+                "auth.json localStorage JWTs failed probe — need bridge/CDP or fresh jar"
+            )
+            self.auth_headers = {}
+            return False
+        logger.info("Chrome-free auth.json localStorage mint verified (no login)")
+        return True
+
     async def refresh_from_storage_state(self, playwright) -> bool:
-        """Mint JWTs from auth.json cookies (shared-account safe when cookies live)."""
+        """Mint JWTs from auth.json (Chrome-free localStorage first, then cookie nav)."""
+        # Prefer pure JSON extract — no Chromium, no password.
+        if await self.refresh_from_auth_json_localstorage():
+            return True
+
         auth_path = _auth_file_path()
         if not os.path.exists(auth_path):
             logger.info("No auth.json at %s — skip cookie capture", auth_path)
+            return False
+        if playwright is None:
+            logger.info("No Playwright for cookie navigation — localStorage mint already tried")
             return False
         proxy_opts = self._get_proxy_config()
         try:
@@ -970,6 +1055,14 @@ class InStatAPI:
 
         if not live_ok:
             self.invalidate_cached_headers(discard_memory=True)
+
+        # Chrome-free / password-free: pull JWTs straight out of auth.json localStorage.
+        # This is the Hudl password workaround — warm INSTAT_AUTH_JSON is enough.
+        try:
+            if await self.refresh_from_auth_json_localstorage():
+                return True
+        except Exception as e:
+            logger.warning("auth.json localStorage mint failed: %s", e)
 
         if pw is not None:
             try:
