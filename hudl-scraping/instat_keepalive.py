@@ -130,11 +130,36 @@ def _plist(python: str, script: str, env_file: Path, every_seconds: int) -> str:
 """
 
 
+def _ensure_cdp_chrome() -> None:
+    """Start debug Chrome if CDP is down — human may need to log in once."""
+    import subprocess
+    import urllib.request
+
+    cdp = os.environ.get("INSTAT_CDP_URL", "http://127.0.0.1:9222").rstrip("/")
+    try:
+        urllib.request.urlopen(cdp + "/json/version", timeout=2)
+        return
+    except Exception:
+        pass
+    script = ROOT / "instat_chrome_debug.sh"
+    if not script.is_file():
+        return
+    subprocess.run(["bash", str(script)], check=False, timeout=60)
+
+
 async def run_once(*, force: bool = False) -> int:
     from playwright.async_api import async_playwright
     from instat_api import InStatAPI, _jwt_exp
 
-    # Self-heal missing Playwright browsers (root cause of prior "never again" failure)
+    # Non-refresh workaround: harvest from live CDP Chrome / token cookie / warm jar.
+    # Do not force password remint or Auth0 refresh_token.
+    os.environ.setdefault("INSTAT_NEVER_LOGIN", "1")
+    os.environ.pop("ALLOW_INSTAT_LOGIN", None)
+    os.environ.pop("INSTAT_DEDICATED_ACCOUNT", None)
+    os.environ["DISABLE_AUTO_LOGIN"] = "1"
+    os.environ.pop("INSTAT_ALLOW_REFRESH_TOKEN", None)
+
+    # Self-heal missing Playwright browsers
     try:
         import subprocess
 
@@ -147,6 +172,8 @@ async def run_once(*, force: bool = False) -> int:
     except Exception:
         pass
 
+    _ensure_cdp_chrome()
+
     api = InStatAPI()
     pw = await async_playwright().start()
     api._pw = pw
@@ -155,9 +182,10 @@ async def run_once(*, force: bool = False) -> int:
         ok = await api.ensure_auth(pw, force=force)
         if not ok:
             print(
-                "KEEPALIVE_FAIL / HARVEST_REQUIRED: could not mint JWTs.\n"
-                "Try auth.json jar / token bridge / import headers, then sync_instat_secrets.\n"
-                "Password path: HUDL_USERNAME / HUDL_PASSWORD (dedicated bot only).\n",
+                "KEEPALIVE_FAIL / HARVEST_REQUIRED: no live CDP session / token cookie.\n"
+                "  bash instat_chrome_debug.sh  # log into InStat once in that window\n"
+                "  python3 instat_token_bridge.py\n"
+                "Then re-run keepalive to sync GH secrets (no refresh_token needed).\n",
                 file=sys.stderr,
             )
             return 1

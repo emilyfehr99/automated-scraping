@@ -1,55 +1,52 @@
-# InStat auth
+# InStat auth (no refresh_token)
 
-Hudl InStat Metropole needs two JWTs (`authorization` + `x-auth-token`). The SPA
-normally does **not** store a refresh token, but Hudl Auth0 **does** allow the
-`refresh_token` grant on client `Mc6UWquyyY4Kqx3lOTEyCBDhveF92CqZ`.
+Hudl Auth0 SPA does not give us a usable `refresh_token` path. Durable access is:
 
-## Durable path (API — no Chrome)
+1. **Keep a logged-in Chrome** (CDP) → harvest JWTs on a timer  
+2. **`token` cookie → `POST /users/token_auth {tk}`** when that cookie is warm  
+3. Sync the JWT triad to GitHub secrets so CI **reuses** tokens (does not remint)
 
-1. **One** successful remint that requests `offline_access` (Auth0 password ROPC
-   or browser login with authorize rewrite) → captures `refresh_token`.
-2. Persist / sync `INSTAT_REFRESH_TOKEN` (plus the JWT triad).
-3. Forever after: `POST https://identity.hudl.com/oauth/token`
-   `grant_type=refresh_token` → new JWTs. No Chrome. No constant harvest.
-
-`ensure_auth` order:
-
-1. env / headers cache JWTs → probe  
-2. auth.json localStorage (chrome-free reuse)  
-3. **Auth0 API** — `refresh_token`, then password ROPC  
-4. cookie / CDP / profile  
-5. opt-in browser login (also rewrites authorize for `offline_access`)
-
-## Secrets (both repos)
-
-| Secret | Role |
-|--------|------|
-| `INSTAT_REFRESH_TOKEN` | Durable Auth0 renewals (preferred) |
-| `INSTAT_X_AUTH_TOKEN` | Metropole scout JWT |
-| `INSTAT_AUTHORIZATION` | Auth0 Bearer JWT |
-| `INSTAT_AUTH_JSON` | Warm Playwright jar (localStorage fallback) |
-| `HUDL_USERNAME` / `HUDL_PASSWORD` | One-shot ROPC / browser remint when refresh missing |
+## Do this once (local)
 
 ```bash
-GH_TOKEN=$(gh auth token) python3 tools/sync_instat_secrets.py
-# syncs JWTs + jar + refresh_token (when present) to hub + automated-scraping
+bash instat_chrome_debug.sh          # opens Chrome; log into InStat once
+python3 instat_keepalive.py --install-launchagent --every-hours 3
+python3 instat_keepalive.py --once   # harvest now + sync secrets if GH_TOKEN set
 ```
 
-## Soft-fail contract
+When SSO eventually dies (days later), log into that same Chrome window again — you are **not** minting JWTs constantly; keepalive only copies live headers into secrets.
 
-| Job | InStat dead? |
-|-----|----------------|
-| `update-goalie-hub` / warehouse | Soft — continue on cache/mirror |
-| `refresh-instat-auth` | Hard `HARVEST_REQUIRED` only if remint **and** secret JWTs fail |
-
-## If refresh_token missing
-
-Fix `HUDL_PASSWORD` (ROPC returns `Wrong email or password` today) **or** bridge:
+Backup harvest (any already-open InStat tab):
 
 ```bash
 python3 instat_token_bridge.py
 # or: python3 instat_import_headers.py --from-clipboard --verify
 ```
 
-Then remint once with `INSTAT_DEDICATED_ACCOUNT=1` so authorize rewrite can
-persist `offline_access` refresh_token for API renewals.
+## `ensure_auth` order
+
+1. env / cache JWTs → probe (reuse if still live — **no remint**)  
+2. auth.json localStorage  
+3. **`/users/token_auth` with opaque `token` cookie** (SPA’s own cookie remint)  
+4. optional Auth0 password ROPC (dedicated bot only)  
+5. cookie nav / CDP / profile  
+6. password browser login only if explicitly allowed  
+
+Refresh-token grant is **off** unless `INSTAT_ALLOW_REFRESH_TOKEN=1`.
+
+## Secrets (both repos)
+
+| Secret | Role |
+|--------|------|
+| `INSTAT_X_AUTH_TOKEN` | Metropole scout JWT |
+| `INSTAT_AUTHORIZATION` | Auth0 Bearer JWT |
+| `INSTAT_AUTH_JSON` | Warm jar (`token` cookie + localStorage) |
+
+```bash
+GH_TOKEN=$(gh auth token) python3 ../nhl-goalie-hub/tools/sync_instat_secrets.py
+```
+
+## CI contract
+
+Data jobs soft-fail InStat and continue on cache. Prefer probing existing secrets
+before `--force-remint`. Local keepalive is the control plane that keeps secrets warm.

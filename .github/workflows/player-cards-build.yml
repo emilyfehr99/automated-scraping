@@ -190,14 +190,16 @@ jobs:
         run: |
           python -m playwright install chromium || \
             timeout 180 python -m playwright install --with-deps chromium
+          # Prefer warm secrets (local CDP keepalive sync). Remint only if dead.
+          if python scripts/ci_instat_auth.py --tokens-only; then
+            echo "Reused live InStat JWTs (no remint)"
+            exit 0
+          fi
+          echo "::warning::Secrets/jar dead — remint cascade (token_auth / password)"
           if python scripts/ci_instat_auth.py --force-remint; then
             exit 0
           fi
-          echo "::warning::Force remint failed — trying existing secret JWTs / auth.json jar"
-          if python scripts/ci_instat_auth.py --tokens-only; then
-            exit 0
-          fi
-          echo "::error::HARVEST_REQUIRED — remint + secret JWTs dead. Bridge/import then sync both repos."
+          echo "::error::HARVEST_REQUIRED — run local CDP Chrome keepalive or token bridge, then sync secrets"
           exit 1
 
       - name: Persist InStat auth cache

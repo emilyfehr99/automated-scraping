@@ -1025,12 +1025,117 @@ class InStatAPI:
         self._persist_auth_headers()
         return True
 
-    async def refresh_from_auth0_api(self) -> bool:
-        """Pure-HTTP Auth0 mint: refresh_token first, then password ROPC.
+    def _token_cookie_from_auth_json(self) -> str:
+        """Opaque Hudl `token` cookie used by SPA checkCookieToken → /users/token_auth."""
+        env = os.getenv("INSTAT_TK_COOKIE", "").strip()
+        if env:
+            return env
+        auth_path = Path(_auth_file_path())
+        if not auth_path.is_file():
+            return ""
+        try:
+            state = json.loads(auth_path.read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        best = ""
+        best_exp = -1.0
+        now = time.time()
+        for c in state.get("cookies") or []:
+            if (c.get("name") or "") != "token":
+                continue
+            val = (c.get("value") or "").strip()
+            if not val:
+                continue
+            exp = float(c.get("expires") or 0)
+            if exp and exp > 0 and exp < now:
+                continue
+            if exp >= best_exp:
+                best_exp = exp
+                best = val
+        return best
 
-        Hudl's SPA does not store refresh_token, but the Auth0 client allows the
-        refresh_token grant. Once we capture offline_access once (ROPC or
-        authorize rewrite during login), CI can renew forever without Chrome.
+    async def refresh_from_token_cookie(self) -> bool:
+        """Hudl SPA workaround (no Auth0 refresh_token): POST /users/token_auth {tk}.
+
+        When the opaque `.hudl.com` `token` cookie is still valid, Metropole returns
+        `auth0Jwt` + `user.token` — same shape the SPA writes to localStorage.
+        """
+        tk = self._token_cookie_from_auth_json()
+        if not tk:
+            logger.info("No Hudl token cookie — skip /users/token_auth mint")
+            return False
+        import urllib.request
+        import urllib.error
+
+        url = f"{API_BASE}/users/token_auth"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"tk": tk}).encode("utf-8"),
+            headers={
+                "content-type": "application/json",
+                "accept": "application/json",
+                "origin": "https://app.hudl.com",
+                "referer": "https://app.hudl.com/instat/hockey/",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            err = e.read().decode("utf-8", "replace")[:200]
+            logger.warning("token_auth HTTP %s: %s", e.code, err)
+            return False
+        except Exception as e:
+            logger.warning("token_auth failed: %s", e)
+            return False
+
+        if not isinstance(body, dict) or not body.get("success"):
+            logger.warning("token_auth rejected tk (success=%s)", body.get("success") if isinstance(body, dict) else None)
+            return False
+
+        auth0 = (body.get("auth0Jwt") or body.get("auth0_token") or "").strip()
+        user = body.get("user") or {}
+        xt = ""
+        if isinstance(user, dict):
+            xt = (user.get("token") or "").strip()
+        if not xt:
+            xt = (body.get("id_token") or body.get("token") or "").strip()
+        if auth0 and not xt:
+            claims = _jwt_claims(auth0) or {}
+            xt = (claims.get("https://identity.hudl.com/instat_token") or "").strip()
+        if not auth0 or not xt:
+            # Some responses only return user; fall back to Auth0-shaped mapper
+            if self._headers_from_auth0_token_response(
+                {
+                    "id_token": body.get("id_token") or "",
+                    "access_token": auth0,
+                }
+            ):
+                pass
+            else:
+                logger.warning("token_auth response missing auth0Jwt/user.token keys=%s", sorted(body))
+                return False
+        else:
+            self.auth_headers = {
+                "x-auth-token": xt,
+                "authorization": auth0 if auth0.lower().startswith("bearer ") else f"Bearer {auth0}",
+            }
+            self._persist_auth_headers()
+
+        await self._ensure_http_client()
+        if not await self.probe_auth():
+            logger.warning("token_auth minted JWTs failed Metropole probe")
+            self.auth_headers = {}
+            return False
+        logger.info("InStat JWTs minted via /users/token_auth (cookie tk — no refresh_token)")
+        return True
+
+    async def refresh_from_auth0_api(self) -> bool:
+        """Optional Auth0 HTTP mint. Disabled by default (no refresh_token path).
+
+        Opt-in: INSTAT_ALLOW_REFRESH_TOKEN=1 for refresh_token grant, and/or
+        dedicated-account password ROPC when HUDL_* is correct.
         """
         import urllib.request
         import urllib.parse
@@ -1058,26 +1163,26 @@ class InStatAPI:
                 logger.warning("Auth0 /oauth/token failed: %s", e)
                 return None
 
-        # 1) refresh_token grant (no password, no Chrome)
-        refresh = _load_refresh_token()
-        if refresh:
-            body = await _post_token(
-                {
-                    "grant_type": "refresh_token",
-                    "client_id": _AUTH0_CLIENT_ID,
-                    "refresh_token": refresh,
-                    "scope": _AUTH0_SCOPE,
-                }
-            )
-            if body and self._headers_from_auth0_token_response(body):
-                await self._ensure_http_client()
-                if await self.probe_auth():
-                    logger.info("InStat JWTs minted via Auth0 refresh_token (API, no Chrome)")
-                    return True
-                logger.warning("Auth0 refresh_token minted JWTs that failed Metropole probe")
-                self.auth_headers = {}
+        allow_rt = os.getenv("INSTAT_ALLOW_REFRESH_TOKEN", "").strip() == "1"
+        if allow_rt:
+            refresh = _load_refresh_token()
+            if refresh:
+                body = await _post_token(
+                    {
+                        "grant_type": "refresh_token",
+                        "client_id": _AUTH0_CLIENT_ID,
+                        "refresh_token": refresh,
+                        "scope": "openid profile email",
+                    }
+                )
+                if body and self._headers_from_auth0_token_response(body):
+                    await self._ensure_http_client()
+                    if await self.probe_auth():
+                        logger.info("InStat JWTs minted via Auth0 refresh_token")
+                        return True
+                    self.auth_headers = {}
 
-        # 2) Resource Owner Password grant (API login — still no Chrome)
+        # Password ROPC (still no Chrome) — only when dedicated login allowed
         if not (_login_allowed() and USERNAME and PASSWORD):
             return False
         for form in (
@@ -1086,7 +1191,7 @@ class InStatAPI:
                 "username": USERNAME,
                 "password": PASSWORD,
                 "client_id": _AUTH0_CLIENT_ID,
-                "scope": _AUTH0_SCOPE,
+                "scope": "openid profile email",
             },
             {
                 "grant_type": "http://auth0.com/oauth/grant-type/password-realm",
@@ -1094,7 +1199,7 @@ class InStatAPI:
                 "password": PASSWORD,
                 "client_id": _AUTH0_CLIENT_ID,
                 "realm": _AUTH0_REALM,
-                "scope": _AUTH0_SCOPE,
+                "scope": "openid profile email",
             },
         ):
             body = await _post_token(form)
@@ -1103,12 +1208,7 @@ class InStatAPI:
             if self._headers_from_auth0_token_response(body):
                 await self._ensure_http_client()
                 if await self.probe_auth():
-                    logger.info(
-                        "InStat JWTs minted via Auth0 password grant (API, no Chrome)%s",
-                        " + refresh_token persisted"
-                        if body.get("refresh_token")
-                        else "",
-                    )
+                    logger.info("InStat JWTs minted via Auth0 password grant (API)")
                     return True
                 self.auth_headers = {}
         return False
@@ -1330,14 +1430,20 @@ class InStatAPI:
             self.invalidate_cached_headers(discard_memory=True)
 
         # Chrome-free / password-free: pull JWTs straight out of auth.json localStorage.
-        # This is the Hudl password workaround — warm INSTAT_AUTH_JSON is enough.
         try:
             if await self.refresh_from_auth_json_localstorage():
                 return True
         except Exception as e:
             logger.warning("auth.json localStorage mint failed: %s", e)
 
-        # Pure Auth0 HTTP API: refresh_token (durable) → password ROPC.
+        # Primary workaround (no refresh_token): opaque Hudl token cookie → token_auth.
+        try:
+            if await self.refresh_from_token_cookie():
+                return True
+        except Exception as e:
+            logger.warning("token_auth cookie mint failed: %s", e)
+
+        # Optional Auth0 HTTP (password ROPC / opt-in refresh_token).
         try:
             if await self.refresh_from_auth0_api():
                 return True
@@ -1390,10 +1496,10 @@ class InStatAPI:
             return True
 
         logger.error(
-            "HARVEST_REQUIRED: InStat JWTs revoked and cannot be minted.\n"
-            "  Prefer: set correct HUDL_* then remint once (captures refresh_token for API renewals)\n"
-            "  Or:     python3 instat_token_bridge.py / instat_import_headers.py\n"
-            "  Then:   sync_instat_secrets.py (includes INSTAT_REFRESH_TOKEN when present)"
+            "HARVEST_REQUIRED: InStat JWTs + token cookie revoked.\n"
+            "  Workaround (no refresh_token): bash instat_chrome_debug.sh → log into InStat once\n"
+            "    then: python3 instat_keepalive.py --once   # CDP harvest → sync secrets\n"
+            "  Or: python3 instat_token_bridge.py / instat_import_headers.py --from-clipboard --verify"
         )
         return False
 
