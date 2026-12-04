@@ -31,8 +31,14 @@ def _instat_api_tokens_configured() -> bool:
     )
 
 
+def _instat_disconnected() -> bool:
+    return os.getenv("INSTAT_DISCONNECTED", "").strip().lower() in ("1", "true", "yes")
+
+
 def _instat_auth_ready() -> bool:
     if _INSTAT_AUTH_BLOCKED:
+        return False
+    if _instat_disconnected():
         return False
     if _instat_api_tokens_configured():
         return True
@@ -414,9 +420,21 @@ async def batch_download_team_pbp(
         return []
 
     if not _instat_auth_ready():
-        raise RuntimeError(
-            "InStat auth missing: set INSTAT_X_AUTH_TOKEN + INSTAT_AUTHORIZATION, or hudl-scraping/auth.json"
+        reason = (
+            "INSTAT_DISCONNECTED — skipping live PBP download (cache-only)"
+            if _instat_disconnected()
+            else "InStat auth missing: set INSTAT_X_AUTH_TOKEN + INSTAT_AUTHORIZATION, or hudl-scraping/auth.json"
         )
+        logger.warning("%s (%d team job(s) skipped)", reason, len(jobs))
+        return [
+            {
+                "team": j.get("team"),
+                "league": j.get("league"),
+                "skipped": True,
+                "error": reason,
+            }
+            for j in jobs
+        ]
 
     results: list[dict[str, Any]] = []
     api = InStatAPI()

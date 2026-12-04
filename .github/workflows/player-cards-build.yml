@@ -241,12 +241,9 @@ jobs:
         working-directory: hudl-scraping
         env:
           PYTHONPATH: ${{ github.workspace }}
+          INSTAT_DISCONNECTED: "1"
           INSTAT_AUTH_FILE: ${{ github.workspace }}/hudl-scraping/auth.json
-          HUDL_USERNAME: ${{ secrets.HUDL_USERNAME }}
-          HUDL_PASSWORD: ${{ secrets.HUDL_PASSWORD }}
-          # Shards use freshly reminted JWTs from the auth job. Login stays off
-          # here so parallel shards do not stampede a remint; auth guarantees
-          # >=6h TTL before shards start.
+          # No Hudl account — never remint; index from restored PBP cache only.
           INSTAT_DEDICATED_ACCOUNT: "0"
           ALLOW_INSTAT_LOGIN: "0"
           DISABLE_AUTO_LOGIN: "1"

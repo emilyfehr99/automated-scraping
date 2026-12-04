@@ -327,8 +327,17 @@ def build_store(
             )
 
     if download_jobs:
-        logger.info("Batch downloading PBP for %s teams (one InStat session)", len(download_jobs))
-        asyncio.run(batch_download_team_pbp(download_jobs))
+        if os.getenv("INSTAT_DISCONNECTED", "").strip().lower() in ("1", "true", "yes"):
+            logger.warning(
+                "INSTAT_DISCONNECTED — skipping live PBP download for %s team(s); using on-disk caches only",
+                len(download_jobs),
+            )
+        else:
+            logger.info("Batch downloading PBP for %s teams (one InStat session)", len(download_jobs))
+            try:
+                asyncio.run(batch_download_team_pbp(download_jobs))
+            except Exception as exc:
+                logger.error("Batch InStat PBP download failed (%s) — continuing with local caches", exc)
 
     if "pwhl" in league_keys:
         from .pwhl_action_sync import ensure_pwhl_action_index
@@ -433,7 +442,13 @@ def main(argv: list[str] | None = None) -> None:
     failed = summary.get("failed_teams") or []
     if failed:
         logger.error("%d team(s) failed: %s", len(failed), ", ".join(f"{lg}/{t}" for lg, t, _ in failed))
-        raise SystemExit(1)
+        if os.getenv("INSTAT_DISCONNECTED", "").strip().lower() in ("1", "true", "yes"):
+            logger.warning(
+                "INSTAT_DISCONNECTED — tolerating %d failed team(s); cache-only build continues",
+                len(failed),
+            )
+        else:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
