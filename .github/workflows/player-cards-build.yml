@@ -172,98 +172,17 @@ jobs:
       - name: Install CI Python deps
         run: pip install -r player_cards/requirements-ci.txt
 
-      # Prefer remint; fall back to warm secrets so shards are never stranded.
+      # InStat/Hudl account gone — never remint or sync JWTs. Shards use on-disk caches.
       - name: Obtain InStat Auth Tokens
         id: auth
-        continue-on-error: true
-        env:
-          INSTAT_AUTH_JSON: ${{ secrets.INSTAT_AUTH_JSON }}
-          INSTAT_X_AUTH_TOKEN: ${{ secrets.INSTAT_X_AUTH_TOKEN }}
-          INSTAT_AUTHORIZATION: ${{ secrets.INSTAT_AUTHORIZATION }}
-          INSTAT_REFRESH_TOKEN: ${{ secrets.INSTAT_REFRESH_TOKEN }}
-          HUDL_USERNAME: ${{ secrets.HUDL_USERNAME }}
-          HUDL_PASSWORD: ${{ secrets.HUDL_PASSWORD }}
-          INSTAT_DEDICATED_ACCOUNT: "1"
-          ALLOW_INSTAT_LOGIN: "1"
-          DISABLE_AUTO_LOGIN: "0"
-          INSTAT_MIN_TTL_HOURS: "6"
         run: |
-          python -m playwright install chromium || \
-            timeout 180 python -m playwright install --with-deps chromium
-          # Prefer warm secrets (local CDP keepalive sync). Remint only if dead.
-          if python scripts/ci_instat_auth.py --tokens-only; then
-            echo "Reused live InStat JWTs (no remint)"
-            exit 0
-          fi
-          echo "::warning::Secrets/jar dead — remint cascade (token_auth / password)"
-          if python scripts/ci_instat_auth.py --force-remint; then
-            exit 0
-          fi
-          echo "::error::HARVEST_REQUIRED — run local CDP Chrome keepalive or token bridge, then sync secrets"
-          exit 1
-
-      - name: Persist InStat auth cache
-        if: always() && steps.auth.outcome == 'success'
-        uses: actions/cache/save@v5
-        with:
-          path: instat_auth_session
-          key: player-cards-instat-auth-${{ github.run_id }}
-
-      # Keep BOTH repos' secrets warm (hub + scraping). Soft-skip if no PAT.
-      - name: Sync minted JWTs to repo secrets (both repos)
-        if: steps.auth.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ secrets.INSTAT_SECRET_SYNC_TOKEN || secrets.GH_PAT || secrets.GOALIE_HUB_SYNC_TOKEN }}
-        run: |
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::warning::No secrets:write PAT — skip dual-repo sync (session artifact still feeds shards)"
-            exit 0
-          fi
-          python3 - <<'PY'
-          import json, base64, subprocess
-          from pathlib import Path
-          hdr = json.loads(Path("instat_auth_session/instat_headers_cache.json").read_text())
-          auth = Path("instat_auth_session/auth.json")
-          repos = [None, "emilyfehr99/nhl-goalie-hub"]
-          def set_secret(name: str, value: str, repo: str | None) -> None:
-              cmd = ["gh", "secret", "set", name, "--body", value]
-              if repo:
-                  cmd.extend(["--repo", repo])
-              subprocess.run(cmd, check=True)
-          for repo in repos:
-              label = repo or "(current/automated-scraping)"
-              print(f"Syncing InStat secrets → {label}")
-              set_secret("INSTAT_X_AUTH_TOKEN", hdr["x-auth-token"], repo)
-              set_secret("INSTAT_AUTHORIZATION", hdr["authorization"], repo)
-              if auth.is_file():
-                  set_secret("INSTAT_AUTH_JSON", base64.b64encode(auth.read_bytes()).decode(), repo)
-              refresh = (hdr.get("refresh_token") or "").strip()
-              if not refresh:
-                  rp = Path("instat_auth_session/instat_refresh_token.txt")
-                  if rp.is_file():
-                      refresh = rp.read_text().strip()
-              if refresh:
-                  set_secret("INSTAT_REFRESH_TOKEN", refresh, repo)
-          print("Synced reminted InStat JWTs (+ refresh_token if present) to both repos")
-          PY
-
-      - name: Upload InStat auth artifact
-        if: steps.auth.outcome == 'success'
-        uses: actions/upload-artifact@v5
-        with:
-          name: instat-auth-session
-          path: instat_auth_session/
-          retention-days: 1
-
-      - name: Fail job only when auth totally unavailable
-        if: steps.auth.outcome != 'success'
-        run: |
-          echo "::error::HARVEST_REQUIRED — player-cards InStat auth unavailable"
-          exit 1
+          echo "auth_ok=0" >> "$GITHUB_OUTPUT"
+          echo "::notice::INSTAT_DISCONNECTED — skip Hudl remint/secret sync; cards use cached PBP/jars only."
+          exit 0
 
   build-shard:
     needs: [check, auth]
-    if: needs.check.outputs.should_build == 'true' && needs.auth.result == 'success'
+    if: needs.check.outputs.should_build == 'true' && needs.auth.result != 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
@@ -280,23 +199,10 @@ jobs:
           cache: pip
           cache-dependency-path: player_cards/requirements-ci.txt
 
-      - name: Download InStat auth artifact
-        uses: actions/download-artifact@v5
-        with:
-          name: instat-auth-session
-          path: instat_auth_session
-
-      - name: Configure InStat auth
+      - name: Configure InStat auth (disconnected — cache only)
         run: |
           mkdir -p ~/.cache/player-cards hudl-scraping
-          if [ -f instat_auth_session/instat_headers_cache.json ]; then
-            cp instat_auth_session/instat_headers_cache.json ~/.cache/player-cards/instat_headers_cache.json
-          fi
-          if [ -f instat_auth_session/auth.json ]; then
-            cp instat_auth_session/auth.json auth.json
-            cp instat_auth_session/auth.json hudl-scraping/auth.json
-          fi
-          echo "Restored verified InStat auth session from auth job"
+          echo "::notice::INSTAT_DISCONNECTED — no auth artifact; shard builds use local/cached PBP only."
 
       - name: Install CI Python deps
         run: pip install -r player_cards/requirements-ci.txt
